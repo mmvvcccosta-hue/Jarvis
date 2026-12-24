@@ -47,7 +47,9 @@ jobs:
             <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
-            <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
+            <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
             <application android:label="Jarvis" android:allowBackup="false"
                 android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
               <activity android:name=".Tela" android:exported="true">
@@ -93,6 +95,9 @@ jobs:
                   requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, "android.permission.POST_NOTIFICATIONS"), 1)
                   Toast.makeText(this, "Permita o microfone e toque em Ligar outra vez", Toast.LENGTH_LONG).show()
                 }
+              }
+              botao("Permitir abrir apps") {
+                startActivity(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:$packageName")))
               }
               botao("Desligar") { stopService(Intent(this, Servico::class.java)) }
               setContentView(ScrollView(this).apply { addView(tela) })
@@ -229,9 +234,13 @@ jobs:
                 val resposta = try {
                   val agora = SimpleDateFormat("EEEE, d 'de' MMMM 'de' yyyy, HH:mm", Locale("pt", "BR")).format(Date())
                   val regras = "Você é o Jarvis. Responda em português do Brasil, chame a pessoa de senhor, com humor seco, " +
-                    "em no máximo três frases, sem markdown. O áudio é um pedido falado a você: responda ao pedido. Agora é $agora."
+                    "em no máximo três frases, sem markdown. O áudio é um pedido falado a você: responda ao pedido. Agora é $agora. " +
+                    "Responda só com JSON: {\"fala\":\"...\",\"acao\":\"...\",\"valor\":\"...\"}. acao é uma de: nenhuma, abrir (valor: nome do app), " +
+                    "alarme (valor: HH:MM em 24h), timer (valor: segundos), lanterna (valor: ligar ou desligar), pesquisar (valor: termos), youtube (valor: termos). " +
+                    "Outras ações você ainda não consegue fazer; diga isso."
                   fun partes(t: String) = JSONObject().put("parts", JSONArray().put(JSONObject().put("text", t)))
-                  val corpo = JSONObject().put("system_instruction", partes(regras)).put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("inline_data",
+                  val corpo = JSONObject().put("system_instruction", partes(regras))
+                    .put("generationConfig", JSONObject().put("responseMimeType", "application/json")).put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("inline_data",
                     JSONObject().put("mime_type", "audio/wav").put("data", Base64.encodeToString(wav(pcm), Base64.NO_WRAP)))))))
                   val c = URL("https://generativelanguage.googleapis.com/v1beta/models/${p.getString("modelo", "")}:generateContent")
                     .openConnection() as HttpURLConnection
@@ -243,8 +252,50 @@ jobs:
                   else JSONObject(c.inputStream.bufferedReader().readText()).getJSONArray("candidates")
                     .getJSONObject(0).getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
                 } catch (e: Exception) { "Senhor, não consegui conexão." }
-                principal.post { if (vivo) { mostrar(resposta); falar(resposta) } }
+                principal.post { if (vivo) { val t = executar(resposta); mostrar(t); falar(t) } }
               }
+            }
+
+            private fun executar(resposta: String): String {
+              val j = try { JSONObject(resposta) } catch (e: Exception) { return resposta }
+              val fala = j.optString("fala", "Feito, senhor.")
+              val v = j.optString("valor").trim()
+              fun abrir(i: Intent): String {
+                if (!android.provider.Settings.canDrawOverlays(this)) return "Senhor, falta tocar em Permitir abrir apps."
+                startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return fala
+              }
+              fun site(u: String) = abrir(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(u + android.net.Uri.encode(v))))
+              fun limpo(t: String) = java.text.Normalizer.normalize(t.lowercase(), java.text.Normalizer.Form.NFD).replace(Regex("[^a-z0-9]"), "")
+              return try {
+                when (j.optString("acao")) {
+                  "abrir" -> {
+                    val apps = packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                    val alvo = limpo(v)
+                    val app = apps.firstOrNull { limpo(it.loadLabel(packageManager).toString()) == alvo }
+                      ?: apps.firstOrNull { alvo.isNotEmpty() && limpo(it.loadLabel(packageManager).toString()).contains(alvo) }
+                    val i = app?.let { packageManager.getLaunchIntentForPackage(it.activityInfo.packageName) }
+                    if (i == null) "Senhor, não encontrei o aplicativo $v." else abrir(i)
+                  }
+                  "alarme" -> {
+                    val (h, m) = v.split(":").map { it.trim().toInt() }
+                    abrir(Intent(android.provider.AlarmClock.ACTION_SET_ALARM).putExtra(android.provider.AlarmClock.EXTRA_HOUR, h)
+                      .putExtra(android.provider.AlarmClock.EXTRA_MINUTES, m).putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, true))
+                  }
+                  "timer" -> abrir(Intent(android.provider.AlarmClock.ACTION_SET_TIMER)
+                    .putExtra(android.provider.AlarmClock.EXTRA_LENGTH, v.toInt()).putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, true))
+                  "lanterna" -> {
+                    val camera = getSystemService(android.hardware.camera2.CameraManager::class.java)
+                    val id = camera.cameraIdList.first { camera.getCameraCharacteristics(it)
+                      .get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true }
+                    camera.setTorchMode(id, v == "ligar")
+                    fala
+                  }
+                  "pesquisar" -> site("https://www.google.com/search?q=")
+                  "youtube" -> site("https://www.youtube.com/results?search_query=")
+                  else -> fala
+                }
+              } catch (e: Exception) { "Senhor, não consegui executar essa ação." }
             }
 
             override fun onDestroy() {
