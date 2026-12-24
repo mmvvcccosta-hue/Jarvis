@@ -1,0 +1,233 @@
+name: Gerar APK do Jarvis
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/jarvis.yml']
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Criar o projeto
+        run: |
+          mkdir -p app/src/main/java/br/jarvis app/src/main/assets
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.7.3' apply false
+            id 'org.jetbrains.kotlin.android' version '2.0.21' apply false
+          }
+          EOF
+          echo 'android.useAndroidX=true' > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android {
+            namespace 'br.jarvis'
+            compileSdk 35
+            defaultConfig { applicationId 'br.jarvis'; minSdk 30; targetSdk 35; versionCode 1; versionName '1.0' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies { implementation 'com.alphacephei:vosk-android:0.3.47' }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
+            <application android:label="Jarvis" android:allowBackup="false"
+                android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".Tela" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Servico" android:foregroundServiceType="microphone" android:exported="false"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/br/jarvis/Tela.kt <<'EOF'
+          package br.jarvis
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Bundle
+          import android.widget.*
+
+          class Tela : Activity() {
+            override fun onCreate(b: Bundle?) {
+              super.onCreate(b)
+              val p = getSharedPreferences("j", MODE_PRIVATE)
+              val tela = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 120, 48, 48) }
+              fun campo(rotulo: String, valor: String) = EditText(this).also {
+                tela.addView(TextView(this).apply { text = rotulo })
+                it.setText(valor); it.setSingleLine(); tela.addView(it)
+              }
+              val chave = campo("Chave da API do Gemini", p.getString("chave", "")!!)
+              chave.inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+              val modelo = campo("Modelo", p.getString("modelo", "gemini-3.5-flash-lite")!!)
+              val nomes = campo("Nomes que ativam (separados por vírgula)", p.getString("nomes", "jarvis,járvis,jarbas,já vis")!!)
+              fun botao(t: String, acao: () -> Unit) = tela.addView(Button(this).apply { text = t; setOnClickListener { acao() } })
+              botao("Ligar o Jarvis") {
+                p.edit().putString("chave", chave.text.toString().trim()).putString("modelo", modelo.text.toString().trim())
+                  .putString("nomes", nomes.text.toString()).apply()
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                  stopService(Intent(this, Servico::class.java))
+                  startForegroundService(Intent(this, Servico::class.java))
+                } else {
+                  requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, "android.permission.POST_NOTIFICATIONS"), 1)
+                  Toast.makeText(this, "Permita o microfone e toque em Ligar outra vez", Toast.LENGTH_LONG).show()
+                }
+              }
+              botao("Desligar") { stopService(Intent(this, Servico::class.java)) }
+              setContentView(ScrollView(this).apply { addView(tela) })
+            }
+          }
+          EOF
+          cat > app/src/main/java/br/jarvis/Servico.kt <<'EOF'
+          package br.jarvis
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.*
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import org.vosk.Model
+          import org.vosk.Recognizer
+          import org.vosk.android.RecognitionListener
+          import org.vosk.android.SpeechService
+          import org.vosk.android.StorageService
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.text.SimpleDateFormat
+          import java.util.*
+          import kotlin.concurrent.thread
+
+          class Servico : Service(), RecognitionListener {
+            private var ouvido: SpeechService? = null
+            private lateinit var voz: TextToSpeech
+            private lateinit var trava: PowerManager.WakeLock
+            private val principal = Handler(Looper.getMainLooper())
+            private var esperandoAte = 0L
+            private var ocupado = false
+            private var vivo = true
+
+            override fun onBind(i: Intent?): IBinder? = null
+
+            private fun aviso(t: String): Notification {
+              val abrir = PendingIntent.getActivity(this, 0, Intent(this, Tela::class.java), PendingIntent.FLAG_IMMUTABLE)
+              return Notification.Builder(this, "j").setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("Jarvis").setContentText(t).setContentIntent(abrir).setOnlyAlertOnce(true).build()
+            }
+            private fun mostrar(t: String) = getSystemService(NotificationManager::class.java).notify(1, aviso(t))
+
+            override fun onCreate() {
+              super.onCreate()
+              getSystemService(NotificationManager::class.java)
+                .createNotificationChannel(NotificationChannel("j", "Jarvis", NotificationManager.IMPORTANCE_LOW))
+              startForeground(1, aviso("Preparando..."), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+              trava = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:ouvir")
+              trava.acquire()
+              voz = TextToSpeech(this) { voz.language = Locale("pt", "BR") }
+              voz.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(id: String?) {}
+                override fun onDone(id: String?) = voltar()
+                @Deprecated("antigo") override fun onError(id: String?) = voltar()
+              })
+              StorageService.unpack(this, "model-pt", "model", { m: Model ->
+                if (vivo) {
+                  ouvido = SpeechService(Recognizer(m, 16000f), 16000f).also { it.startListening(this) }
+                  mostrar("Ouvindo")
+                }
+              }, { e -> mostrar("Erro no modelo de voz: ${e.message}") })
+            }
+
+            private fun voltar() {
+              principal.postDelayed({ ocupado = false; ouvido?.reset(); ouvido?.setPause(false) }, 400)
+            }
+            private fun falar(t: String) {
+              ocupado = true
+              ouvido?.setPause(true)
+              if (voz.speak(t, TextToSpeech.QUEUE_FLUSH, null, "r") != TextToSpeech.SUCCESS) voltar()
+            }
+
+            override fun onResult(h: String) {
+              val texto = JSONObject(h).optString("text").trim()
+              if (texto.isEmpty() || ocupado) return
+              mostrar("Ouvi: $texto")
+              val nomes = getSharedPreferences("j", MODE_PRIVATE).getString("nomes", "")!!
+                .lowercase().split(",").map { it.trim() }.filter { it.isNotEmpty() }
+              val nome = nomes.firstOrNull { " $texto ".contains(" $it ") }
+              if (nome != null) {
+                val pedido = " $texto ".substringAfter(" $nome ").trim()
+                if (pedido.isEmpty()) { esperandoAte = SystemClock.elapsedRealtime() + 10000; falar("Sim, senhor?") }
+                else perguntar(pedido)
+              } else if (SystemClock.elapsedRealtime() < esperandoAte) perguntar(texto)
+            }
+
+            private fun perguntar(q: String) {
+              esperandoAte = 0
+              ocupado = true
+              ouvido?.setPause(true)
+              val p = getSharedPreferences("j", MODE_PRIVATE)
+              thread {
+                val resposta = try {
+                  val agora = SimpleDateFormat("EEEE, d 'de' MMMM 'de' yyyy, HH:mm", Locale("pt", "BR")).format(Date())
+                  val regras = "Você é o Jarvis. Responda em português do Brasil, chame a pessoa de senhor, com humor seco, " +
+                    "em no máximo três frases, sem markdown. Agora é $agora."
+                  fun partes(t: String) = JSONObject().put("parts", JSONArray().put(JSONObject().put("text", t)))
+                  val corpo = JSONObject().put("system_instruction", partes(regras)).put("contents", JSONArray().put(partes(q)))
+                  val c = URL("https://generativelanguage.googleapis.com/v1beta/models/${p.getString("modelo", "")}:generateContent")
+                    .openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"; c.doOutput = true; c.connectTimeout = 15000; c.readTimeout = 30000
+                  c.setRequestProperty("Content-Type", "application/json")
+                  c.setRequestProperty("x-goog-api-key", p.getString("chave", ""))
+                  c.outputStream.use { it.write(corpo.toString().toByteArray()) }
+                  if (c.responseCode != 200) "Senhor, o servidor respondeu com o erro ${c.responseCode}."
+                  else JSONObject(c.inputStream.bufferedReader().readText()).getJSONArray("candidates")
+                    .getJSONObject(0).getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
+                } catch (e: Exception) { "Senhor, não consegui conexão." }
+                principal.post { if (vivo) falar(resposta) }
+              }
+            }
+
+            override fun onPartialResult(h: String) {}
+            override fun onFinalResult(h: String) {}
+            override fun onError(e: Exception) { mostrar("Erro no microfone: ${e.message}") }
+            override fun onTimeout() {}
+
+            override fun onDestroy() {
+              vivo = false
+              ouvido?.stop(); ouvido?.shutdown()
+              voz.shutdown()
+              if (trava.isHeld) trava.release()
+              super.onDestroy()
+            }
+          }
+          EOF
+      - name: Baixar o modelo de voz em português
+        run: |
+          curl -fL -o m.zip https://alphacephei.com/vosk/models/vosk-model-small-pt-0.3.zip
+          unzip -q m.zip
+          mv vosk-model-small-pt-0.3 app/src/main/assets/model-pt
+          echo pt-0.3 > app/src/main/assets/model-pt/uuid
+      - run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
